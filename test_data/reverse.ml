@@ -6,3 +6,4 @@ let rec reverse_aux xs acc =
 
 let reverse xs =
   reverse_aux xs []
+(* [@@ensures "forall u, mem_list v u <==> mem_list xs u"] *)

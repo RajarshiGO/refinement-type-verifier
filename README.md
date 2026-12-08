@@ -146,11 +146,10 @@ How the verifier interprets it:
   at every call to the helper; the helper's body is not re-verified.
 - **`[@@ensures]` on the target** serves as the inductive hypothesis.
   - Recursive calls are assumed to satisfy the conjunction of all its
-    `[@@ensures]` clauses.
-  - If the target has none, recursive calls are assumed to satisfy the
-    postcondition being checked.
+    `[@@ensures]` clauses and of the postcondition being checked.
   - The clauses are **not** checked automatically. Each one is checked by
-    passing it on the command line.
+    passing it on the command line. The hypothesis is only justified once
+    every clause has been checked this way.
 
 Because only the target is checked, a specification written for a helper
 refers to names the target does not have, and is rejected. In
@@ -196,6 +195,8 @@ as `p && (forall u, q)` is rejected with a parse error.
 ## Running the examples
 
 The commands below assume `dune build` has been run.
+
+Every file in `test_data/` lists correct specifications as `[@@ensures "…"]` lines, either as annotations or commented out as `(* [@@ensures "…"] *)`; the quoted text of a clause about the last function can be copied directly as the `<spec>` argument of the commands below.
 
 **A single specification:**
 

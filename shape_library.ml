@@ -41,6 +41,106 @@ let mk_or_safe ctx = function
   | [x] -> x
   | xs  -> Boolean.mk_or ctx xs
 
+(* ------------------------------------------------------------------ *)
+(*  Element field of a constructor                                      *)
+(*                                                                      *)
+(*  Every predicate that talks about "the elements" of a structure      *)
+(*  (mem_T, all_less_T, ord_T, is_bst_T, the heap/leftist/treap         *)
+(*  families and their bridge lemmas, and the ground instances added    *)
+(*  per query) must agree on which int field of a constructor is the    *)
+(*  stored element. When they disagreed, the generated axiom set was    *)
+(*  inconsistent and every specification verified, `false` included    *)
+(*  (e.g. `N of int * int * lh * lh`: mem_lh used the first int, the    *)
+(*  min-heap bridge `is_min_heap t ∧ mem t u ⟹ heap_min t ≤ u` used the  *)
+(*  last). This is now the single source of that choice. Each           *)
+(*  constructor has at most one element field; any other int field is  *)
+(*  bookkeeping (height, rank, priority, …).                            *)
+(*                                                                      *)
+(*  Rule, for a constructor with several int fields:                    *)
+(*    1. type name contains "avl": the first int is the stored height,  *)
+(*       the element is the next one;                                   *)
+(*    2. otherwise an int placed between two recursive fields;          *)
+(*    3. otherwise, if the constructor holds a list of the same type    *)
+(*       (binomial / pairing heap children), the last int;              *)
+(*    4. otherwise, with two or more recursive fields (the ambiguous    *)
+(*       leftist-heap `rank * value * l * r` vs treap                   *)
+(*       `key * priority * l * r` layout), the last int if the file's    *)
+(*       specifications use a heap/leftist predicate (see               *)
+(*       prefer_last_element), else the first;                          *)
+(*    5. otherwise the first int.                                       *)
+(*  A constructor with a single int field uses it.                      *)
+(* ------------------------------------------------------------------ *)
+
+type field_kind = KInt | KRec | KListRec | KOther
+
+(* Types for which rule 4 picks the last int field. Filled by
+   Solver.register_adt from the specifications before any predicate of
+   the type is derived. *)
+let prefer_last_element : (string, unit) Hashtbl.t = Hashtbl.create 8
+
+let name_has_avl type_name =
+  let lower = String.lowercase_ascii type_name in
+  let n = String.length lower in
+  let rec has i = i + 3 <= n && (String.sub lower i 3 = "avl" || has (i + 1)) in
+  has 0
+
+let element_index_of_kinds type_name (kinds : field_kind list) : int option =
+  let ix = List.mapi (fun i k -> (i, k)) kinds in
+  let ints = List.filter_map (fun (i, k) -> if k = KInt then Some i else None) ix in
+  let recs = List.filter_map (fun (i, k) -> if k = KRec then Some i else None) ix in
+  match ints with
+  | [] -> None
+  | [i] -> Some i
+  | first :: rest ->
+      if name_has_avl type_name then Some (List.hd rest)
+      else
+        let sandwiched = List.filter (fun i ->
+          List.exists (fun r -> r < i) recs && List.exists (fun r -> r > i) recs) ints in
+        let last = List.nth ints (List.length ints - 1) in
+        match sandwiched with
+        | i :: _ -> Some i
+        | [] ->
+            if List.mem KListRec kinds then Some last
+            else if List.length recs >= 2 && Hashtbl.mem prefer_last_element type_name
+            then Some last
+            else Some first
+
+let field_kind type_name (bt : basetype) =
+  match bt with
+  | RInt -> KInt
+  | RUserType n when n = type_name -> KRec
+  | RList (RUserType n) when n = type_name -> KListRec
+  | _ -> KOther
+
+(** Index of the element field of a constructor with field types [args]. *)
+let element_index type_name (args : basetype list) : int option =
+  element_index_of_kinds type_name (List.map (field_kind type_name) args)
+
+(** Same rule from Z3 argument sorts, for code that only has Z3 terms
+    (ground instances). Sorts are matched by name, as elsewhere. *)
+let element_index_of_sorts type_name (sorts : Z3.Sort.sort list) : int option =
+  let kind s =
+    match Z3.Sort.to_string s with
+    | "Int" -> KInt
+    | n when n = type_name -> KRec
+    | n when n = type_name ^ "_list" -> KListRec
+    | _ -> KOther
+  in
+  element_index_of_kinds type_name (List.map kind sorts)
+
+(** Element field of the constructor named [cname] of [type_name]. *)
+let element_index_of_ctor type_name cname : int option =
+  match Hashtbl.find_opt Logic.z3_ctor_map cname with
+  | Some d -> element_index_of_sorts type_name (Z3.FuncDecl.get_domain d)
+  | None -> None
+
+(** The int fields of a constructor other than its element field. *)
+let bookkeeping_int_indices type_name (args : basetype list) : int list =
+  let e = element_index type_name args in
+  List.filter_map (fun (i, bt) ->
+    if bt = RInt && Some i <> e then Some i else None)
+    (List.mapi (fun i bt -> (i, bt)) args)
+
 (** Return (int_indices, rec_indices) for a constructor's field list. *)
 let classify_fields type_name args =
   let ix = List.mapi (fun i bt -> (i, bt)) args in
@@ -90,10 +190,9 @@ let detect_heap type_name ctors =
         (* >= 1 rather than = 1: a rank/balance-bookkeeping int field
            (e.g. leftist heap's `N of rank * value * heap * heap`) is
            common alongside the real ordering key and shouldn't block
-           detection entirely — see derive_heap_predicates/
-           derive_min_heap_predicates below, which pick the *last* int
-           field as the value (the one adjacent to the children), not
-           the first. *)
+           detection entirely — derive_heap_predicates/
+           derive_min_heap_predicates below take the constructor's
+           element field (see element_index) as the value. *)
         List.length ii >= 1 && List.length ri = 2 && no_user_type_others
       ) non_null in
       if ok && non_null <> [] then Some (null_name, non_null) else None
@@ -114,12 +213,11 @@ let derive_heap_predicates ctx slvr type_name null_name non_null_ctors =
   let null_ctor = get_ctor null_name in
 
   let ctor_info = List.map (fun (cname, args) ->
-    let (ii, ri) = classify_fields type_name args in
-    (* Last int field, not first: a bookkeeping field (e.g. leftist heap's
-       rank) conventionally comes before the real ordering value, which
-       sits adjacent to the recursive children — see detect_heap. *)
-    let vi = match List.rev ii with i::_ -> i
-      | [] -> failwith (Printf.sprintf "[ShapeLib] No int field in '%s'" cname) in
+    let (_, ri) = classify_fields type_name args in
+    (* The node's value is the constructor's element field, the same one
+       mem_<type> uses: the bridge lemmas below relate heap_max to mem. *)
+    let vi = match element_index type_name args with Some i -> i
+      | None -> failwith (Printf.sprintf "[ShapeLib] No int field in '%s'" cname) in
     (cname, vi, ri, List.length args)
   ) non_null_ctors in
 
@@ -145,8 +243,8 @@ let derive_heap_predicates ctx slvr type_name null_name non_null_ctors =
     ) ctor_info (Boolean.mk_true ctx)
   in
 
-  FuncDecl.add_rec_def ctx hmax_decl    [x_expr] hmax_body;
-  FuncDecl.add_rec_def ctx is_heap_decl [x_expr] is_heap_body;
+  Logic.add_rec_def ctx hmax_decl    [x_expr] hmax_body;
+  Logic.add_rec_def ctx is_heap_decl [x_expr] is_heap_body;
 
   (* Bridge: is_heap (Ctor(l,v,r)) => (null l \/ hmax l <= v) /\ (null r \/ hmax r <= v)
      — i.e. each direct child's own max is bounded by its parent's stored
@@ -307,11 +405,10 @@ let derive_min_heap_predicates ctx slvr type_name null_name non_null_ctors =
   let null_ctor = get_ctor null_name in
 
   let ctor_info = List.map (fun (cname, args) ->
-    let (ii, ri) = classify_fields type_name args in
-    (* Last int field, not first — see the matching comment in
-       derive_heap_predicates above. *)
-    let vi = match List.rev ii with i::_ -> i
-      | [] -> failwith (Printf.sprintf "[ShapeLib] No int field in '%s'" cname) in
+    let (_, ri) = classify_fields type_name args in
+    (* Element field, as in derive_heap_predicates above. *)
+    let vi = match element_index type_name args with Some i -> i
+      | None -> failwith (Printf.sprintf "[ShapeLib] No int field in '%s'" cname) in
     (cname, vi, ri, List.length args)
   ) non_null_ctors in
 
@@ -339,8 +436,8 @@ let derive_min_heap_predicates ctx slvr type_name null_name non_null_ctors =
     ) ctor_info (Boolean.mk_true ctx)
   in
 
-  FuncDecl.add_rec_def ctx hmin_decl       [x_expr] hmin_body;
-  FuncDecl.add_rec_def ctx is_min_heap_decl [x_expr] is_min_heap_body;
+  Logic.add_rec_def ctx hmin_decl       [x_expr] hmin_body;
+  Logic.add_rec_def ctx is_min_heap_decl [x_expr] is_min_heap_body;
 
   (* Bridge: is_min_heap p /\ p = Ctor(l,v,r) => (null l \/ v <= hmin l) /\ ... *)
   let null_expr = Expr.mk_app ctx null_ctor [] in
@@ -445,7 +542,9 @@ let derive_pairing_heap_predicates ctx slvr type_name null_name ctor_name int_id
 
   let nil_cname  = type_name ^ "LNil" in
   let cons_cname = type_name ^ "LCons" in
-  let root_idx   = List.nth int_idxs (List.length int_idxs - 1) in
+  let root_idx   = match element_index_of_ctor type_name ctor_name with
+    | Some i -> i
+    | None -> List.nth int_idxs (List.length int_idxs - 1) in
 
   let is_ph_name  = "is_heap" in
   let is_phl_name = "is_ph_list_" ^ type_name in
@@ -500,8 +599,8 @@ let derive_pairing_heap_predicates ctx slvr type_name null_name ctor_name int_id
         (Boolean.mk_true ctx))
   in
 
-  FuncDecl.add_rec_def ctx is_ph_decl  [t_expr]             is_ph_body;
-  FuncDecl.add_rec_def ctx is_phl_decl [pv_expr; ts_expr]   is_phl_body;
+  Logic.add_rec_def ctx is_ph_decl  [t_expr]             is_ph_body;
+  Logic.add_rec_def ctx is_phl_decl [pv_expr; ts_expr]   is_phl_body;
 
   (* Bridge: is_heap(h) /\ mem_heap(h, u) ==> u >= heap_min(h)
      For pairing heap min-ordering: if is_heap(t) then all elements u in t satisfy
@@ -606,7 +705,7 @@ let derive_pairing_heap_predicates ctx slvr type_name null_name ctor_name int_id
            Expr.mk_app ctx is_heap_list_decl [hs]])
         (Boolean.mk_true ctx))
   in
-  FuncDecl.add_rec_def ctx is_heap_list_decl [hl_ts_expr] is_heap_list_body;
+  Logic.add_rec_def ctx is_heap_list_decl [hl_ts_expr] is_heap_list_body;
 
   (* E3: is_heap_list(LCons(h,hs)) <=> is_heap(h) /\ is_heap_list(hs) —
      same E-matching-expansion-in-one-step rationale as E1/E2 above. *)
@@ -696,7 +795,9 @@ let derive_binomial_predicates ctx slvr type_name ctor_name int_idxs list_idx =
 
   let nil_cname  = type_name ^ "LNil"  in
   let cons_cname = type_name ^ "LCons" in
-  let root_idx   = List.nth int_idxs (List.length int_idxs - 1) in
+  let root_idx   = match element_index_of_ctor type_name ctor_name with
+    | Some i -> i
+    | None -> List.nth int_idxs (List.length int_idxs - 1) in
 
   let mem_t_name  = "mem_" ^ type_name in
   let mem_tl_name = "mem_" ^ lname in
@@ -767,10 +868,10 @@ let derive_binomial_predicates ctx slvr type_name ctor_name int_idxs list_idx =
         (Boolean.mk_true ctx))
   in
 
-  FuncDecl.add_rec_def ctx mem_t_decl  [t_expr;  u_expr] mem_t_body;
-  FuncDecl.add_rec_def ctx mem_tl_decl [ts_expr; u_expr] mem_tl_body;
-  FuncDecl.add_rec_def ctx isht_decl   [t_expr]          isht_body;
-  FuncDecl.add_rec_def ctx isbh_decl   [ts_expr]         isbh_body;
+  Logic.add_rec_def ctx mem_t_decl  [t_expr;  u_expr] mem_t_body;
+  Logic.add_rec_def ctx mem_tl_decl [ts_expr; u_expr] mem_tl_body;
+  Logic.add_rec_def ctx isht_decl   [t_expr]          isht_body;
+  Logic.add_rec_def ctx isbh_decl   [ts_expr]         isbh_body;
 
   (* B1: is_binheap(Cons hd tl) => is_heap_tree hd /\ is_binheap tl
      Trigger: (is_binheap (treeLCons hd tl)) — fires on concrete cons cells *)
@@ -869,10 +970,12 @@ let derive_treap_predicates ctx _slvr type_name null_name ctor_name int_idxs rec
     match Hashtbl.find_opt Logic.shape_pred_registry ("all_greater_" ^ type_name) with
     | Some d -> d | None -> failwith "[ShapeLib] all_greater not found" in
 
-  (* Convention: first int = key (BST field), second int = priority (heap field)
-     For a type like Node(left, key, prio, right), int_idxs = [key_idx; prio_idx] *)
-  let key_idx  = List.nth int_idxs 0 in
-  let prio_idx = List.nth int_idxs 1 in
+  (* The key is the constructor's element field (the one is_bst_<type>
+     and mem_<type> use); the other int field is the priority. *)
+  let key_idx  = match element_index_of_ctor type_name ctor_name with
+    | Some i -> i | None -> List.nth int_idxs 0 in
+  let prio_idx = match List.filter (fun i -> i <> key_idx) int_idxs with
+    | i :: _ -> i | [] -> List.nth int_idxs 1 in
   let left_idx  = List.nth rec_idxs 0 in
   let right_idx = List.nth rec_idxs 1 in
 
@@ -929,8 +1032,8 @@ let derive_treap_predicates ctx _slvr type_name null_name ctor_name int_idxs rec
       (Boolean.mk_true ctx)
   in
 
-  FuncDecl.add_rec_def ctx prio_decl     [x_expr] prio_body;
-  FuncDecl.add_rec_def ctx is_treap_decl [x_expr] is_treap_body;
+  Logic.add_rec_def ctx prio_decl     [x_expr] prio_body;
+  Logic.add_rec_def ctx is_treap_decl [x_expr] is_treap_body;
 
   (* Bridge: is_treap t /\ mem t u => treap_prio t >= treap_prio of any element
      Simpler useful bridge: is_treap t => is_bst t (already encoded in body) *)
@@ -989,9 +1092,12 @@ let derive_leftist_predicates ctx slvr type_name null_name non_null_ctors =
   (* For each ctor: int_idxs = [rank_idx; val_idx], rec_idxs = [left_idx; right_idx] *)
   let ctor_info = List.map (fun (cname, args) ->
     let (ii, ri) = classify_fields type_name args in
-    (* First int = rank, second int = value *)
-    let rank_idx = List.nth ii 0 in
-    let val_idx  = List.nth ii 1 in
+    (* The value is the constructor's element field (the one mem_<type>
+       uses, see element_index); the other int field is the rank. *)
+    let val_idx  = match element_index type_name args with
+      | Some i -> i | None -> List.nth ii 1 in
+    let rank_idx = match List.filter (fun i -> i <> val_idx) ii with
+      | i :: _ -> i | [] -> List.nth ii 0 in
     let left_idx  = List.nth ri 0 in
     let right_idx = List.nth ri 1 in
     (cname, rank_idx, val_idx, left_idx, right_idx)
@@ -1061,8 +1167,8 @@ let derive_leftist_predicates ctx slvr type_name null_name non_null_ctors =
     ) ctor_info (Boolean.mk_true ctx)
   in
 
-  FuncDecl.add_rec_def ctx lmin_decl [x_expr] lmin_body;
-  FuncDecl.add_rec_def ctx isl_decl  [x_expr] is_leftist_body;
+  Logic.add_rec_def ctx lmin_decl [x_expr] lmin_body;
+  Logic.add_rec_def ctx isl_decl  [x_expr] is_leftist_body;
 
   (* Bridge: is_leftist t /\ mem t u => u >= leftist_min t *)
   (match Hashtbl.find_opt Logic.shape_pred_registry ("mem_" ^ type_name) with
@@ -1245,8 +1351,8 @@ let derive_rbtree_predicates ctx slvr type_name null_name ctor_name
       branch (Boolean.mk_true ctx)
   in
 
-  FuncDecl.add_rec_def ctx bh_decl   [x_expr] bh_body;
-  FuncDecl.add_rec_def ctx isrb_decl [x_expr] isrb_body;
+  Logic.add_rec_def ctx bh_decl   [x_expr] bh_body;
+  Logic.add_rec_def ctx isrb_decl [x_expr] isrb_body;
 
   (* Bridge: is_rbtree t => black_height(left t) = black_height(right t) *)
   let t_bv = Quantifier.mk_bound ctx 0 tree_sort in
@@ -1358,8 +1464,8 @@ let derive_braun_predicates ctx slvr type_name null_name non_null_ctors =
     ) ctor_info (Boolean.mk_true ctx)
   in
 
-  FuncDecl.add_rec_def ctx size_decl [x_expr] size_body;
-  FuncDecl.add_rec_def ctx isb_decl  [x_expr] is_braun_body;
+  Logic.add_rec_def ctx size_decl [x_expr] size_body;
+  Logic.add_rec_def ctx isb_decl  [x_expr] is_braun_body;
 
   (* Bridge: is_braun t => |size(left t) - size(right t)| <= 1 *)
   List.iter (fun (cname, _, ri, _) ->
@@ -1495,7 +1601,7 @@ let derive_pair_list_predicates ctx slvr type_name pair_sort_name =
     let cons_case = Boolean.mk_or ctx [head_matches; rec_call] in
     let body = Boolean.mk_ite ctx is_cons cons_case (Boolean.mk_false ctx) in
 
-    Z3.FuncDecl.add_rec_def ctx mem_pair_decl
+    Logic.add_rec_def ctx mem_pair_decl
       [Expr.mk_const_s ctx "xs_mp" list_sort;
        Expr.mk_const_s ctx "a_mp"  a_sort;
        Expr.mk_const_s ctx "b_mp"  b_sort]
@@ -1575,7 +1681,7 @@ let derive_pair_list_predicates ctx slvr type_name pair_sort_name =
                 Expr.mk_app ctx reach_decl [tl3; u_bv3]
               ] in
               let body3 = Boolean.mk_ite ctx is_cons3 cons_case3 (Boolean.mk_false ctx) in
-              Z3.FuncDecl.add_rec_def ctx reach_decl
+              Logic.add_rec_def ctx reach_decl
                 [Expr.mk_const_s ctx "xs_mr" list_sort;
                  Expr.mk_const_s ctx "u_mr"  a_sort]
                 body3;

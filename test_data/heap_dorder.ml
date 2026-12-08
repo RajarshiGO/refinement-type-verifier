@@ -12,10 +12,10 @@ let rec insert x h =
       else Same (l, y, insert x r)
 (*[@@requires "is_min_heap h"]
 [@@ensures "is_min_heap v"]
-[@@ensures "forall u, mem_heap v u ==> mem_heap h u || u = x"]
+[@@ensures "forall u, mem_heap v u ==> (mem_heap h u || (u = x))"]
 [@@ensures "forall u, mem_heap h u ==> mem_heap v u"]
 [@@ensures "mem_heap v x"]
-[@@ensures "forall u w, cross_heap h u w ==> cross_heap v u w || u = x || w = x"]*)
+[@@ensures "forall u w, cross_heap h u w ==> (cross_heap v u w || (u = x) || (w = x))"]*)
 
 let rec merge h1 h2 =
   match h2 with
@@ -24,8 +24,8 @@ let rec merge h1 h2 =
   | Diff (l, x, r) -> merge (merge (insert x h1) l) r
 [@@requires "is_min_heap h1 && is_min_heap h2"]
 (*[@@ensures "is_min_heap v"]
-[@@ensures "forall u, mem_heap v u ==> mem_heap h1 u || mem_heap h2 u"]
-[@@ensures "forall u, mem_heap h1 u || mem_heap h2 u ==> mem_heap v u"]*)
+[@@ensures "forall u, mem_heap v u ==> (mem_heap h1 u || mem_heap h2 u)"]
+[@@ensures "forall u, (mem_heap h1 u || mem_heap h2 u) ==> mem_heap v u"]*)
 
 
 let find_min h =

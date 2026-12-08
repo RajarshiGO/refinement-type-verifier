@@ -8,7 +8,7 @@ let rec insert xx t =
   | Node (l, y, n) ->
       if xx <= y then Node (insert y n, xx, l)
       else Node (insert xx n, y, l)
-(* [@@ensures "forall u, mem_tree v u ==> mem_tree t u || u = xx"] *)
+(* [@@ensures "forall u, mem_tree v u ==> (mem_tree t u || (u = xx))"] *)
 
 (* ---- Deletion helpers ---- *)
 (* Returns the leftmost (minimum) element of the tree *)
@@ -74,7 +74,7 @@ let rec merge l n =
             let l2 = extract_tree l in
             let n2 = replace_min_tree x n in
             Node (n2, nx, l2))
-(*[@@ensures "forall u, mem_tree v u ==> mem_tree l u || mem_tree n u"]
+(*[@@ensures "forall u, mem_tree v u ==> (mem_tree l u || mem_tree n u)"]
 
 (* Removes and discards the minimum element, returns the merged result *)
 let extract_min_tree tx =

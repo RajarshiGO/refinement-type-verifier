@@ -18,7 +18,7 @@
    (3) "len_bst v >= len_bst t"
        Add never removes elements.
 
-   (4) "forall u, mem_bst v u ==> (mem_bst t u || u = x)"
+   (4) "forall u, mem_bst v u ==> (mem_bst t u || (u = x))"
        Result contains only elements of t plus possibly x.
 
    (5) "forall u, mem_bst t u ==> mem_bst v u"
@@ -120,7 +120,7 @@ let rec add_tree (x : int) (t : bst) : bst =
      [@@ensures "len_bst v >= len_bst t"]
      [@@ensures "len_bst v <= len_bst t + 1"]
      [@@ensures "forall u, mem_bst t u ==> mem_bst v u"]
-     [@@ensures "forall u, mem_bst v u ==> (mem_bst t u || u = x)"] *)
+     [@@ensures "forall u, mem_bst v u ==> (mem_bst t u || (u = x))"] *)
   (* [@@ensures "is_bst t ==> is_bst v"] = *)
   match t with
   | Leaf ->

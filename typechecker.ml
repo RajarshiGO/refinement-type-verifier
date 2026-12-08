@@ -712,6 +712,16 @@ let rec subst_in_type x replacement_expr t =
   | RArrow (param, t_in, t_out) ->
       let t_in' = subst_in_type x replacement_expr t_in in
       if param = x then RArrow (param, t_in', t_out)
+      else if subst_expr param (EVar "__occurs_probe__") replacement_expr
+              <> replacement_expr then begin
+        (* Capture-avoiding: the replacement mentions this binder (e.g.
+           the call `alternate ys xs'` against `xs:list → ys:list → τ`
+           would turn [xs := ys] into a reference to the inner `ys`), so
+           rename the binder first. *)
+        let param' = fresh_name param in
+        let t_out' = subst_in_type param (EVar param') t_out in
+        RArrow (param', t_in', subst_in_type x replacement_expr t_out')
+      end
       else RArrow (param, t_in', subst_in_type x replacement_expr t_out)
 
 let rec basetype_to_rtyp (bt : basetype) : rtyp =
@@ -1390,6 +1400,14 @@ let check_implication_impl ctx p1 p2 =
       let witness_int_vars = List.filter_map (fun (orig_v, w) ->
         if List.mem_assoc orig_v path_eqs
         then None else Some w) witness_pairs in
+      (* Each concretisation `name := value` below replaces `name` in the
+         goal only; the hypotheses (p1, the path conditions) still talk
+         about the original `name`. A model of the substituted query can
+         therefore be spurious (e.g. `cross_bst v a b ==> a < b` in a BST
+         probe, `mem_avl t v` in avl_min.ml). The pins are kept so that an
+         Invalid result can be re-checked with `name = value` assumed. *)
+      let pins = ref [] in
+      let pins_nil = ref [] in
       let (p2_final, te_vars_acc) = List.fold_left
       (fun (p, evs) (name, bt) ->
         (* Concretise both RUserType and RList ADT variables to depth-1
@@ -1491,6 +1509,7 @@ let check_implication_impl ctx p1 p2 =
                   let new_te_vars =
                     List.filter_map snd ctor_args_and_fresh @ !extra_te_vars in
                   let concrete = ECtor(rec_info.c_name, ctor_args) in
+                  pins := (name, concrete) :: !pins;
                   (subst_expr name concrete p, evs @ new_te_vars)
               | _ -> (p, evs))
         | _ -> (p, evs)))
@@ -1547,6 +1566,7 @@ let check_implication_impl ctx p1 p2 =
             ) global_ctor_env None in
             (match nil_ctor_opt, rec_ctor_opt with
               | Some nil_name, Some _ ->
+                  pins_nil := (name, ECtor(nil_name, [])) :: !pins_nil;
                   (subst_expr name (ECtor(nil_name, [])) p, evs, true)
               | _ -> (p, evs, changed))
         | _ -> (p, evs, changed))
@@ -1714,13 +1734,32 @@ let check_implication_impl ctx p1 p2 =
       in
       (cvs_result, ho_extras2)
       in
-      let (cvs_result_nonnil, ho_extras2_nonnil) = build_and_check p2_final te_vars_acc in
+      (* Accept a counterexample of the concretised goal only if the goal
+         with the concretisations assumed as hypotheses also has one;
+         otherwise it may come from an unconstrained copy of a variable. *)
+      let confirm_invalid (res, ho) p2 te_vars pins =
+        match res with
+        | Solver.V_Invalid _ when pins <> [] ->
+            let pinned =
+              List.fold_left (fun acc (n, c) ->
+                EBinOp (Implies, EBinOp (Eq, EVar n, c), acc)) p2 pins in
+            (match build_and_check pinned te_vars with
+             | (Solver.V_Invalid _, _) as r -> r
+             | _ ->
+                 log "[CEX] Concretised counterexample not confirmed with the variables pinned -> Unknown\n";
+                 (Solver.V_Unknown, ho))
+        | _ -> (res, ho)
+      in
+      let (cvs_result_nonnil, ho_extras2_nonnil) =
+        confirm_invalid (build_and_check p2_final te_vars_acc)
+          p2_final te_vars_acc !pins in
       let (cvs_result_final, ho_extras2_final) =
         match cvs_result_nonnil with
         | Solver.V_Invalid _ -> (cvs_result_nonnil, ho_extras2_nonnil)
         | Solver.V_Valid when any_nil_subst ->
             let (cvs_result_nil, ho_extras2_nil) =
-              build_and_check p2_final_nil te_vars_acc_nil in
+              confirm_invalid (build_and_check p2_final_nil te_vars_acc_nil)
+                p2_final_nil te_vars_acc_nil !pins_nil in
             (match cvs_result_nil with
              | Solver.V_Valid -> (Solver.V_Valid, ho_extras2_nonnil)
              | Solver.V_Invalid _ ->
@@ -4588,10 +4627,19 @@ let verify program spec_str =
                 with e ->
                   log "[Solver] Warning: declare_uninterpreted for '%s' failed: %s\n"
                     name (Printexc.to_string e));
-              (try Solver.assert_spec_axiom ~requires_expr:precond_expr_opt name arg_sorts spec
-                with e ->
-                  log "[Solver] Warning: assert_spec_axiom for '%s' failed: %s\n"
-                    name (Printexc.to_string e))
+              (* The specification being checked is deliberately NOT
+                 asserted as an axiom `forall args. requires ==> spec(f args)`
+                 here. That axiom assumes the conclusion for every input,
+                 the current one included, and holds in every query of
+                 this check: for a specification that no result can
+                 satisfy (`false`, `v > x && v < x`, …) it is itself
+                 inconsistent, and every proof obligation, base cases
+                 included, became vacuously valid (confirmed with the spec
+                 `false` on test_data/alternate.ml, reverse_noacc.ml and
+                 skew_heap.ml). The inductive hypothesis reaches recursive
+                 calls through the function's type in ctx_final below,
+                 which applies it only at actual recursive call sites. *)
+              ()
             end;
 
             let ctx_final =
@@ -4608,7 +4656,9 @@ let verify program spec_str =
                    to insert's own membership-preservation clause on the
                    recursive call — needed to bound what new elements a
                    recursive insert could have introduced — even though
-                   that fact is just as true as is_bst itself. Falls back
+                   that fact is just as true as is_bst itself. The
+                   specification being checked is added to the file's
+                   clauses (see below). Falls back
                    to target_type (spec alone) if there's no contract or
                    no ensures clauses to combine, or if parsing any of
                    them fails, rather than risk breaking the case that
@@ -4628,6 +4678,22 @@ let verify program spec_str =
                               parse_spec_with_args ns s) ensures_strs in
                             let combined = List.fold_left (fun acc p ->
                               EBinOp(And, acc, p)) (List.hd parsed) (List.tl parsed) in
+                            (* The specification being checked belongs in
+                               the hypothesis too, not only the file's
+                               clauses: it is what this check proves by
+                               induction. Without it, a clause passed on the
+                               command line but absent from the file (e.g.
+                               avl_insert.ml's membership clause, commented
+                               out) had no hypothesis for the recursive
+                               call and could not be proved, while the same
+                               clause written in the file could. Sound as
+                               mutual induction: each file clause is proved
+                               assuming the file clauses on smaller inputs,
+                               and this specification assuming those and
+                               itself. *)
+                            let combined =
+                              if List.mem spec parsed then combined
+                              else EBinOp(And, combined, spec) in
                             RRefined("v", target_base, combined)
                       with _ -> target_type)
                 in
@@ -4883,7 +4949,17 @@ let verify program spec_str =
                            | Some tn ->
                                (match build_small_adt_value tn with
                                 | Some (concrete, te_vars) ->
-                                    (subst_expr x concrete e, evs @ te_vars)
+                                    (* Pin x to the concrete value instead of
+                                       substituting it away: the precondition
+                                       is added later over the original
+                                       variables, and substitution left it
+                                       constraining an unrelated free x
+                                       (spurious counterexamples, e.g.
+                                       bst.ml's `cross_bst v a b ==> a < b`). *)
+                                    (EBinOp (Implies,
+                                       EBinOp (Eq, EVar x, concrete),
+                                       subst_expr x concrete e),
+                                     evs @ te_vars)
                                 | None -> (e, evs))
                            | None -> (e, evs))
                         ) (grounded_body, []) direct_var_types
@@ -4915,25 +4991,15 @@ let verify program spec_str =
             with TypeError msg when is_unknown_json msg ->
               log
                 "[CEX] Inductive proof Unknown — running direct falsification\n";
-              let note = trace_note
-                ("Inductive check inconclusive; direct falsification: search for a model of ¬("
-                 ^ Pretty.pp_formula direct_spec_formula ^ ")") in
               match Solver.falsify_directly direct_var_types direct_spec_formula with
               | Solver.V_Valid ->
                   log "[CEX] Spec is semantically correct — IH too weak\n";
-                  trace_set_status note
-                    (JUnknown "no counterexample: spec holds but the induction hypothesis is too weak");
                   Unknown
               | Solver.V_Unknown ->
                   log "[CEX] Direct falsification timed out\n";
-                  trace_set_status note (JUnknown "solver timed out");
                   Unknown
               | Solver.V_Invalid (_model_msg, assignments) ->
                   log "[CEX] Spec is genuinely wrong — reporting CEX\n";
-                  trace_set_status note
-                    (JFail (pp_cex (List.map (fun (k, v) ->
-                       ((match Hashtbl.find_opt name_map k with Some s -> s | None -> k), v))
-                       assignments)));
                   let best = Hashtbl.create 8 in
                   List.iter (fun (k, v) ->
                     let src =

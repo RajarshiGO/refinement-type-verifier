@@ -18,3 +18,6 @@ let rec find_min t =
      | Leaf -> x
      | Node (_, _, _, _) -> find_min l)
   [@@requires "is_avl_avl t"]
+(* [@@ensures "forall u, mem_avl t u ==> ((v <= u) && mem_avl t v)"] *)
+(* The clause above holds but currently gives "unknown". "mem_avl t v" alone
+   is false: for t = Leaf the result is 0. *)

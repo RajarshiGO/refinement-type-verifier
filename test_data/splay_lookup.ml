@@ -36,12 +36,12 @@
              brings k to root iff k is present.
              [This direction is still hard without stronger splay spec]
 
-   (1a) "v = true ==> mem_bst t k"
+   (1a) "(v = true) ==> mem_bst t k"
         Provable with splay membership bi-implication annotation.
         If v=true then k = root of splay(k,t), so k ∈ splay(k,t),
         so k ∈ t by the bi-implication.
 
-   (1b) "v = false ==> not (mem_bst t k)"
+   (1b) "(v = false) ==> not (mem_bst t k)"
         Requires knowing splay brings k to root when present.
         Not provable from membership-only splay annotation alone.
 
@@ -137,7 +137,7 @@ let rec splay (k : int) (t : bst) : bst
   (* [@@ensures "forall u, mem_bst v u <==> mem_bst t u"] *)
 
 (* lookup: splay k to root, check if root = k.
-   Valid spec: "v = true ==> mem_bst t k"   (provable with splay annotation)
+   Valid spec: "(v = true) ==> mem_bst t k"   (provable with splay annotation)
    Valid spec: "is_bst t ==> (v = mem_bst t k)"  (full correctness, conditional)
    Invalid spec: "v = mem_bst t k"  (CEX: non-BST tree where splay finds k
                                       but BST-search mem_bst misses it) *)

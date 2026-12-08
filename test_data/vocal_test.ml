@@ -104,3 +104,4 @@ let mem h k = mem_bucket_real h.data.(k mod (Array.length h.data)) k
 let population h = h.population
 
 let length h = h.population
+(* [@@ensures "v = h.population"] *)

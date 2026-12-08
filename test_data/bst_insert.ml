@@ -15,3 +15,5 @@ let rec bst_insert x tree =
       else
         (* Value already exists, return tree unchanged *)
         tree
+(* [@@ensures "forall u, mem_bst v u <==> (mem_bst tree u || (u = x))"] *)
+(* [@@ensures "mem_bst v x"] *)

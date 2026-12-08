@@ -32,3 +32,4 @@ let rec delete n t =
         Node (delete n lt, x, rt)
       else
         Node (lt, x, delete n rt)
+(* [@@ensures "forall u, (mem_bst t u && (u <> n)) ==> mem_bst v u"] *)

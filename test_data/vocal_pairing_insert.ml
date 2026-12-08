@@ -12,3 +12,6 @@ let merge_heap h1 h2 =
            if x1 <= x2 then Node (x1, h2 :: l1) else Node (x2, h1 :: l2))
 
 let insert x h = merge_heap (Node (x, [])) h
+(* [@@ensures "forall u, mem_heap v u <==> (mem_heap h u || (u = x))"] *)
+(* [@@ensures "is_heap h ==> is_heap v"] *)
+(* [@@ensures "len_heap v = len_heap h + 1"] *)

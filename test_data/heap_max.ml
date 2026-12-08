@@ -9,4 +9,4 @@ let maximum mheap : int =
   | Same (_, x, _) -> x
   | Diff (_, x, _) -> x
 [@@requires "is_heap mheap"]
-(* [@@ensures "forall u, mem_heap mheap u ==> v >= u"] *)
+(* [@@ensures "forall u, mem_heap mheap u ==> (v >= u)"] *)

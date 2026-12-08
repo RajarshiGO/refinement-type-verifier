@@ -47,20 +47,32 @@ family below.
 In a file with more than one matching type, the suffixed name is the
 unambiguous choice.
 
-### Data fields
+### Element fields
 
-Most predicates talk about the integers stored in a structure. The verifier
-decides which `int` fields of a constructor are **data** (elements) and which
-are bookkeeping (heights, ranks):
+Most predicates talk about the integers stored in a structure. Each
+constructor has at most one **element** field; any other `int` field is
+bookkeeping (a height, rank or priority). Every predicate, including the heap
+and treap families, uses the same element field. For a constructor with
+several `int` fields it is chosen as follows:
 
 1. If the type name contains `avl`, the first `int` field is the stored
-   height, and the remaining ones are data.
-2. Otherwise, if a constructor has several `int` fields, the field placed
-   between two recursive fields is the data field. In
-   `Node of tree * int * tree * int`, the first `int` is data and the second
-   is not.
-3. Otherwise, all `int` fields are data. In `More of int * int * bucket`, both
-   integers count as elements.
+   height and the next one is the element.
+2. Otherwise, an `int` field placed between two recursive fields is the
+   element. In `Node of tree * int * tree * int`, the first `int` is the
+   element.
+3. Otherwise, if the constructor holds a list of its own type (binomial and
+   pairing heaps), the last `int` field is the element. In
+   `Node of int * int * tree list` (rank, root, children), the root is.
+4. Otherwise, if the constructor has two or more subtrees, the layout is
+   ambiguous: `N of int * int * h * h` is a leftist heap (rank, value) or a
+   treap (key, priority). The last `int` is the element if the file's
+   specifications use a heap or leftist-heap predicate (`is_heap`,
+   `heap_max`, `is_min_heap`, `heap_min`, `is_leftist`, `leftist_min`) and no
+   treap predicate; otherwise the first.
+5. Otherwise, the first `int` field is the element. In
+   `More of int * int * bucket` (key, value), the key is.
+
+A constructor with a single `int` field uses that field.
 
 ### Name-based heuristics
 
@@ -160,10 +172,15 @@ exactly one data `int` and exactly two recursive fields, such as
 | `is_bst_T t` | `t` is a binary search tree: at every node, all elements of the left subtree are `<` the node's value and all elements of the right subtree are `>` it (strict, so no duplicates). Alias: `is_bst` |
 | `ord_left_T t a b` | some node of `t` stores `a`, and `b` occurs in its left subtree. Alias: `ord_left` |
 | `ord_right_T t a b` | some node of `t` stores `a`, and `b` occurs in its right subtree. Alias: `ord_right` |
-| `cross_T t a b` | `a` and `b` occur in the two different subtrees of some node of `t`. The relation holds in both orders, so `cross_T t a b` and `cross_T t b a` are equivalent. Alias: `cross` |
+| `cross_T t a b` | some node of `t` has `a` in its left subtree and `b` in its right subtree. Alias: `cross` |
 
-`mem_T` on these types is plain membership. It does not assume that `t` is
-ordered; a property that relies on ordering should also state `is_bst`.
+`mem_T` on these types is plain membership, also for types whose name
+contains `bst`. It does not assume that `t` is ordered; a property that
+relies on ordering should also state `is_bst`. The ordering fact for `cross`
+is written with `is_bst` in the hypothesis:
+`forall a b, (is_bst v && cross_bst v a b) ==> a < b`. Without it, the
+verifier cannot derive `a < b` from preconditions about subtrees alone and
+reports `unknown`.
 
 Examples:
 
@@ -272,8 +289,12 @@ forall u, mem_binheap v u ==> (mem_binheap ts1 u || mem_binheap ts2 u)
 ### Leftist heaps
 
 A type with one constant constructor, whose other constructors each hold two
-`int` fields (rank, then value) and two recursive fields, such as
-`type lh = E | N of int * int * lh * lh`, receives:
+`int` fields and two recursive fields, such as
+`type lh = E | N of int * int * lh * lh`, receives the predicates below. The
+value is the element field and the other `int` is the rank. With the
+`rank * value * l * r` layout shown, the value is the last `int` as long as
+the file's specifications use a leftist-heap or heap predicate (rule 4
+above).
 
 | Predicate | Meaning |
 |---|---|
@@ -283,25 +304,21 @@ A type with one constant constructor, whose other constructors each hold two
 ## Treaps
 
 A type with one constant constructor and one constructor holding two `int`
-fields and two recursive fields, in which the key sits **between** the
-subtrees, such as
+fields and two recursive fields receives the predicates below. The key is the
+element field and the other `int` is the priority. Both of these layouts work:
 
 ```ocaml
-type tp = Leaf | Node of tp * int * tp * int   (* left, key, right, priority *)
+type tp = Leaf | Node of tp * int * tp * int     (* left, key, right, priority *)
+type tree = Leaf | Node of int * int * tree * tree (* key, priority, left, right *)
 ```
 
-receives:
+The second layout is read this way as long as the file's specifications do
+not use heap or leftist-heap predicates (rule 4 above). The type receives:
 
 | Predicate | Meaning |
 |---|---|
 | `is_treap_T t` | `is_bst_T t` on keys, both subtrees are treaps, and each non-empty child's priority is `≤` the parent's (max-heap on priorities). Alias: `is_treap` |
 | `treap_prio_T t` | the priority at the root (`0` for an empty tree). Alias: `treap_prio` |
-
-The key must sit between the subtrees because the treap predicates are built
-on `is_bst_T`, which needs exactly one data `int` (rule 2 above). With both
-integers placed before or after the subtrees, as in `Node of int * int * tree *
-tree` (`test_data/treap.ml`), the type is recognised as a leftist heap
-instead, and `is_treap` is unbound.
 
 ## Red-black trees
 
@@ -338,16 +355,3 @@ For example, with `T = pair_int_int_list` (`zip.ml`):
 ```
 forall a b, mem_pair_pair_int_int_list v a b ==> mem_list xs a && mem_list ys b
 ```
-
-## Known issue
-
-For two shapes, the generated axioms are currently inconsistent, and every
-specification verifies, including `false`:
-
-- leftist-heap shapes, among them `test_data/treap.ml` and
-  `test_data/treap_delete.ml`;
-- binomial-heap shapes.
-
-Until this is fixed, a `valid` verdict on a file containing such a type
-should not be trusted. A quick check is to run the specification `false`
-against the file: it should come back `invalid`.

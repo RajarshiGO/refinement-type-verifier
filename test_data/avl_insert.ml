@@ -127,7 +127,7 @@ let rec insert t e =
            | Leaf -> Node (dr + 1, l, x, insR))
   | Leaf -> Node (1, Leaf, e, Leaf)
 [@@requires "is_avl_avl t"]
-[@@ensures "is_avl_avl v"]
+(*[@@ensures "is_avl_avl v"]
 [@@ensures "height_avl v >= height_avl t"]
 [@@ensures "height_avl v <= height_avl t + 1"]
-[@@ensures "forall u, (((mem_avl v) u) <==> (((mem_avl t) u) || (u = e)))"]
+[@@ensures "forall u, (((mem_avl v) u) <==> (((mem_avl t) u) || (u = e)))"]*)

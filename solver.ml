@@ -536,30 +536,18 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
     has 0
   in
 
-  (* For AVL types the FIRST int field is the stored height, not a data value.
-     data_int_indices returns only the indices of data int fields. *)
+  (* The element field of a constructor, as a 0- or 1-element list. The
+     choice is made by Shape_library.element_index, shared with the shape
+     library and the per-query ground instances: every predicate that
+     talks about a structure's elements must agree on it, or the axiom set
+     becomes inconsistent (see element_index's comment). For AVL-named
+     types the first int is the stored height; a height-augmented layout
+     such as `Node of tree * int * tree * int` uses the int between the
+     subtrees; other int fields are bookkeeping. *)
   let data_int_indices (args : basetype list) =
-    let int_indices = List.filter_map (fun (i, bt) ->
-      if bt = RInt then Some i else None
-    ) (List.mapi (fun i bt -> (i, bt)) args) in
-    if is_avl_type && List.length int_indices > 1 then List.tl int_indices
-    else if List.length int_indices > 1 then
-      (* Multiple int fields but not AVL-named by the "avl" substring
-         heuristic above (e.g. a height-augmented BST literally called
-         `tree`, `Node of tree * int * tree * int` — value then height):
-         prefer the int field sandwiched between two recursive fields
-         (the real BST/heap ordering key) over one trailing after all
-         children (a bookkeeping field like height/rank). Falls back to
-         all indices if nothing is sandwiched, matching prior behavior. *)
-      let rec_indices = List.filter_map (fun (i, bt) ->
-        if bt = RUserType type_name then Some i else None
-      ) (List.mapi (fun i bt -> (i, bt)) args) in
-      let sandwiched = List.filter (fun i ->
-        List.exists (fun r -> r < i) rec_indices &&
-        List.exists (fun r -> r > i) rec_indices
-      ) int_indices in
-      (match sandwiched with [] -> int_indices | _ -> sandwiched)
-    else int_indices
+    match Shape_library.element_index type_name args with
+    | Some i -> [i]
+    | None -> []
   in
 
   (* Index of the stored height field (first RInt for AVL nodes) *)
@@ -800,7 +788,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
       Boolean.mk_ite ctx is_match (mk_and_safe ctx conds) acc
     ) ctors (Boolean.mk_true ctx)
   in
-  Z3.FuncDecl.add_rec_def ctx all_less_decl [x_expr; v_expr] all_less_body;
+  Logic.add_rec_def ctx all_less_decl [x_expr; v_expr] all_less_body;
 
   let all_gt_body =
     List.fold_right (fun (ctor_name, args) acc ->
@@ -818,7 +806,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
       Boolean.mk_ite ctx is_match (mk_and_safe ctx conds) acc
     ) ctors (Boolean.mk_true ctx)
   in
-  Z3.FuncDecl.add_rec_def ctx all_gt_decl [x_expr; v_expr] all_gt_body;
+  Logic.add_rec_def ctx all_gt_decl [x_expr; v_expr] all_gt_body;
 
   let all_ge_body =
     List.fold_right (fun (ctor_name, args) acc ->
@@ -836,7 +824,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
       Boolean.mk_ite ctx is_match (mk_and_safe ctx conds) acc
     ) ctors (Boolean.mk_true ctx)
   in
-  Z3.FuncDecl.add_rec_def ctx all_ge_decl [x_expr; v_expr] all_ge_body;
+  Logic.add_rec_def ctx all_ge_decl [x_expr; v_expr] all_ge_body;
 
   (* ================================================================= *)
   (* 3. GENERATE MEM BODY (WITH CONDITIONAL BST/AVL SEARCH)            *)
@@ -861,28 +849,15 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
                     List.hd int_fields
                 in
           let eq_cond = Boolean.mk_eq ctx u_expr val_f in
-          if is_bst_type && not is_avl_type then
-            match rec_fields with
-            | [left; right] ->
-                let go_left  = Boolean.mk_and ctx [
-                  Arithmetic.mk_lt ctx u_expr val_f;
-                  Expr.mk_app ctx mem_decl [left; u_expr]] in
-                let go_right = Boolean.mk_and ctx [
-                  Arithmetic.mk_gt ctx u_expr val_f;
-                  Expr.mk_app ctx mem_decl [right; u_expr]] in
-                mk_and_safe ctx [
-                  Expr.mk_app ctx all_less_decl [left; val_f];
-                  Expr.mk_app ctx all_gt_decl [right; val_f];
-                  Boolean.mk_or ctx [eq_cond; go_left; go_right]]
-            | [tail] ->
-                mk_and_safe ctx [
-                  Expr.mk_app ctx all_gt_decl [tail; val_f];
-                  Boolean.mk_or ctx [eq_cond;
-                    Boolean.mk_and ctx [
-                      Arithmetic.mk_gt ctx u_expr val_f;
-                      Expr.mk_app ctx mem_decl [tail; u_expr]]]]
-            | _ -> eq_cond
-          else begin
+          (* Plain membership for every type, BST-named ones included.
+             mem_<bst> used to be an ordered search here (requiring
+             all_less/all_greater at each node), while the per-query ground
+             instances asserted plain membership; that disagreement was an
+             inconsistency, and the plain reading is the one the examples
+             (splay_*.ml: rotations preserve membership with no is_bst
+             premise) and users rely on. Ordering is stated separately
+             with is_bst_<type>. *)
+          begin
             let list_child_calls = match mem_list_stuff with
               | Some (mld, _, _) ->
                   List.filter_map (fun (i, bt) ->
@@ -926,7 +901,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
       Boolean.mk_ite ctx is_match branch_val acc
     ) ctors (Boolean.mk_false ctx)
   in
-  Z3.FuncDecl.add_rec_def ctx mem_decl [x_expr; u_expr] mem_body;
+  Logic.add_rec_def ctx mem_decl [x_expr; u_expr] mem_body;
 
   (* For pairing heap shapes, define the companion mem_<type>_list predicate.
      mem_list(heapLNil, u) = false
@@ -949,56 +924,15 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
                Expr.mk_app ctx mld      [Expr.mk_app ctx tail_sel [ts_expr]; u_expr]])
              (Boolean.mk_false ctx))
        in
-       Z3.FuncDecl.add_rec_def ctx mld [ts_expr; u_expr] mem_list_body;
+       Logic.add_rec_def ctx mld [ts_expr; u_expr] mem_list_body;
        log "[Solver] Derived recursive mem_%s + companion mem_%sLList for pairing heap\n"
          type_name type_name
    | None -> ());
 
-  (* 3b. EXPLICIT UNFOLD AXIOMS FOR mem_ (pattern-triggered, cons-specific)
-     add_rec_def is unreliable under quantifiers (Z3 needs multi-step chain).
-     These axioms have a concrete-constructor pattern so Z3 can expand
-     mem(cons(h,t), u) in a single E-matching step. Only for non-BST/AVL
-     types where membership is a simple union over int and recursive fields. *)
-  if not is_bst_type && not is_avl_type then
-    List.iter (fun (ctor_name, args) ->
-      let int_idxs = data_int_indices args in
-      let rec_idxs = List.filter_map (fun (i, bt) ->
-        if is_direct_rec bt then Some i else None
-      ) (List.mapi (fun i bt -> (i, bt)) args) in
-      if int_idxs <> [] then begin
-        (* Build fresh bound-variable Z3 exprs for each field of this ctor *)
-        let field_bvs = List.mapi (fun i bt ->
-          Expr.mk_const_s ctx
-            (Printf.sprintf "bv_%s_%d" ctor_name i)
-            (Logic.type_to_sort ctx bt)
-        ) args in
-        let ctor_decl  = Hashtbl.find Logic.z3_ctor_map ctor_name in
-        let cons_term  = Expr.mk_app ctx ctor_decl field_bvs in
-        let mem_cons   = Expr.mk_app ctx mem_decl [cons_term; u_expr] in
-        let int_exprs  = List.map (fun i -> List.nth field_bvs i) int_idxs in
-        let rec_exprs  = List.map (fun i -> List.nth field_bvs i) rec_idxs in
-        let val_f      = List.hd int_exprs in
-        let eq_cond    = Boolean.mk_eq ctx u_expr val_f in
-        let rec_calls  = List.map (fun r -> Expr.mk_app ctx mem_decl [r; u_expr]) rec_exprs in
-        let list_idxs  = List.filter_map (fun (i, bt) ->
-          if is_list_rec bt then Some i else None
-        ) (List.mapi (fun i bt -> (i, bt)) args) in
-        let list_calls = match mem_list_stuff with
-          | Some (mld, _, _) ->
-              List.map (fun i -> Expr.mk_app ctx mld [List.nth field_bvs i; u_expr]) list_idxs
-          | None -> []
-        in
-        let rhs        = Boolean.mk_or ctx (eq_cond :: rec_calls @ list_calls) in
-        let body       = Boolean.mk_iff ctx mem_cons rhs in
-        let pattern    = Z3.Quantifier.mk_pattern ctx [mem_cons] in
-        let axiom      =
-          Z3.Quantifier.expr_of_quantifier
-            (Z3.Quantifier.mk_forall_const ctx (field_bvs @ [u_expr]) body
-               None [pattern] [] None None)
-        in
-        Logic.axiom_registry := axiom :: !Logic.axiom_registry
-      end
-    ) ctors;
+  (* 3b. The per-constructor unfolding axioms for mem_<type> are added by
+     add_mem_unfold_axioms, after the shape library has run: it may
+     replace mem_<type>'s definition (binomial heaps), and the axioms must
+     restate the definition in force, not this one. *)
 
   (* 3c. EXPLICIT UNFOLD AXIOM FOR mem_companion list (pairing heap only)
      forall h hs u, mem_<type>_list(LCons(h,hs), u) <==> mem_<type>(h,u) || mem_<type>_list(hs,u)
@@ -1077,7 +1011,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
       Boolean.mk_ite ctx is_match branch_val acc
     ) ctors (Boolean.mk_false ctx)
   in
-  Z3.FuncDecl.add_rec_def ctx ord_decl [x_expr; u_expr; v_expr] ord_body;
+  Logic.add_rec_def ctx ord_decl [x_expr; u_expr; v_expr] ord_body;
 
   (* ================================================================= *)
   (* 4b. GENERATE ORD_LEFT AND ORD_RIGHT BODIES                        *)
@@ -1115,7 +1049,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
       Boolean.mk_ite ctx is_match branch_val acc
     ) ctors (Boolean.mk_false ctx)
   in
-  Z3.FuncDecl.add_rec_def ctx ord_left_decl [x_expr; u_expr; v_expr] ord_left_body;
+  Logic.add_rec_def ctx ord_left_decl [x_expr; u_expr; v_expr] ord_left_body;
 
   let ord_right_body =
     List.fold_right (fun (ctor_name, args) acc ->
@@ -1146,7 +1080,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
       Boolean.mk_ite ctx is_match branch_val acc
     ) ctors (Boolean.mk_false ctx)
   in
-  Z3.FuncDecl.add_rec_def ctx ord_right_decl [x_expr; u_expr; v_expr] ord_right_body;
+  Logic.add_rec_def ctx ord_right_decl [x_expr; u_expr; v_expr] ord_right_body;
 
   (* cross_X t u v: DOrder's cross-link/sibling atom -- u reachable in
      one recursive field, v reachable in a DIFFERENT recursive field, of
@@ -1187,7 +1121,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
       Boolean.mk_ite ctx is_match branch_val acc
     ) ctors (Boolean.mk_false ctx)
   in
-  Z3.FuncDecl.add_rec_def ctx cross_decl [x_expr; u_expr; v_expr] cross_body;
+  Logic.add_rec_def ctx cross_decl [x_expr; u_expr; v_expr] cross_body;
 
   let zero  = Arithmetic.Integer.mk_numeral_i ctx 0 in
   let one   = Arithmetic.Integer.mk_numeral_i ctx 1 in
@@ -1250,7 +1184,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
       Boolean.mk_ite ctx (Expr.mk_app ctx recognizer [x_expr]) branch_val acc
     ) ctors zero
   in
-  Z3.FuncDecl.add_rec_def ctx len_decl [x_expr] len_body;
+  Logic.add_rec_def ctx len_decl [x_expr] len_body;
 
   (* Companion len_<type>_list's own body, mirroring mem_list_stuff's/
      occ_list_stuff's own add_rec_def blocks: nil -> 0,
@@ -1273,7 +1207,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
                Expr.mk_app ctx lld      [Expr.mk_app ctx tail_sel [ts_expr]]])
              zero)
        in
-       Z3.FuncDecl.add_rec_def ctx lld [ts_expr] len_list_body;
+       Logic.add_rec_def ctx lld [ts_expr] len_list_body;
        log "[Solver] Derived recursive len_%s + companion len_%sLList for pairing heap\n"
          type_name type_name
    | None -> ());
@@ -1427,7 +1361,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
       Boolean.mk_ite ctx is_match branch_val acc
     ) ctors occ_zero
   in
-  Z3.FuncDecl.add_rec_def ctx occ_decl [x_expr; u_expr] occ_body;
+  Logic.add_rec_def ctx occ_decl [x_expr; u_expr] occ_body;
 
   (* Companion occ_<type>_list, mirroring mem_list_stuff's own
      add_rec_def block above: nil -> 0, cons(h,hs) -> occ(h) + occ_list(hs). *)
@@ -1449,7 +1383,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
                Expr.mk_app ctx old      [Expr.mk_app ctx tail_sel [ts_expr]; u_expr]])
              occ_zero)
        in
-       Z3.FuncDecl.add_rec_def ctx old [ts_expr; u_expr] occ_list_body;
+       Logic.add_rec_def ctx old [ts_expr; u_expr] occ_list_body;
        log "[Solver] Derived recursive occ_%s + companion occ_%sLList for pairing heap\n"
          type_name type_name
    | None -> ());
@@ -1553,7 +1487,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
         Boolean.mk_ite ctx (Expr.mk_app ctx recognizer [x_expr]) branch_val acc
       ) ctors zero
     in
-    Z3.FuncDecl.add_rec_def ctx height_decl [x_expr] height_body;
+    Logic.add_rec_def ctx height_decl [x_expr] height_body;
 
     (* Global axiom: height_<type> is always >= 0. Same reasoning as
        len_nonneg above (Z3 cannot derive non-negativity of a recursively-
@@ -1647,7 +1581,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
         Boolean.mk_ite ctx (Expr.mk_app ctx recognizer [x_expr]) branch_val acc
       ) ctors (Boolean.mk_true ctx)
     in
-    Z3.FuncDecl.add_rec_def ctx is_avl_decl [x_expr] is_avl_body;
+    Logic.add_rec_def ctx is_avl_decl [x_expr] is_avl_body;
     let tree_var = Quantifier.mk_bound ctx 2 list_sort in
     let bound_var = Quantifier.mk_bound ctx 1 int_sort in
     let u_var = Quantifier.mk_bound ctx 0 int_sort in
@@ -1907,7 +1841,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
         Boolean.mk_ite ctx (Expr.mk_app ctx recognizer [x_expr]) branch_val acc
       ) ctors (Boolean.mk_true ctx)
     in
-    Z3.FuncDecl.add_rec_def ctx is_bst_decl [x_expr] is_bst_body;
+    Logic.add_rec_def ctx is_bst_decl [x_expr] is_bst_body;
 
     (* Root membership bridge:                                              *)
     (*   is_bst(t) /\ is_Node(t)  =>  mem_bst(t, Node_f1(t))              *)
@@ -2158,7 +2092,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
         Boolean.mk_ite ctx (Expr.mk_app ctx recognizer [x_expr]) branch_val acc
       ) ctors (Boolean.mk_false ctx)
     in
-    Z3.FuncDecl.add_rec_def ctx cross_decl [x_expr; u_expr; v_expr] cross_body;
+    Logic.add_rec_def ctx cross_decl [x_expr; u_expr; v_expr] cross_body;
 
     (* Bridge: is_bst t /\ cross t u v => u < v *)
     (match Hashtbl.find_opt Logic.shape_pred_registry ("is_bst_" ^ type_name) with
@@ -2284,7 +2218,7 @@ let derive_shape_predicates ?(skip_bst = false) (type_name : string)
         Boolean.mk_ite ctx (Expr.mk_app ctx recognizer [x_expr]) branch_val acc
       ) ctors (Boolean.mk_true ctx)   (* null case: sorted [] = true *)
     in
-    Z3.FuncDecl.add_rec_def ctx sorted_decl [x_expr] sorted_body;
+    Logic.add_rec_def ctx sorted_decl [x_expr] sorted_body;
 
     (* Tried and reverted (2026-07-25): an explicit "forall h t,
        sorted(Cons(h,t)) => all_ge(t,h) /\ sorted(t)" lemma, restating
@@ -2883,6 +2817,56 @@ let create_list_sort_for ctx type_name ctors (elem_bt : basetype) =
   end
 
 (* Register ADT with basetype *)
+(* Per-constructor unfolding axioms for mem_<type>:
+     forall fields u. mem(C(fields), u) = <definition of mem on C(fields)>
+   with the pattern mem(C(fields), u), so that E-matching can expand
+   mem on a constructor term in one step (add_rec_def alone is unreliable
+   under quantifiers). The right-hand side is the recorded definition of
+   mem_<type> instantiated and simplified (Logic.unfold_rec_def), so it
+   always agrees with the definition in force. It used to be written out
+   by hand here; that copy took a different int field than the shape
+   library's definition for `Node of int * int * tree list` (binomial
+   heaps) and omitted the children list, which made the axiom set
+   inconsistent: every specification over such a type verified,
+   `false` included. Run after Shape_library.load_for_adt, which may
+   replace mem_<type>'s definition. As before, BST/AVL-named types are
+   skipped (their mem is an ordered search) and so are constructors
+   without an element field. *)
+let add_mem_unfold_axioms (type_name : string)
+                          (ctors : (string * basetype list) list) =
+  let lower = String.lowercase_ascii type_name in
+  let contains sub =
+    let n = String.length lower and m = String.length sub in
+    let rec go i = i + m <= n && (String.sub lower i m = sub || go (i + 1)) in
+    go 0
+  in
+  if not (contains "bst") && not (contains "avl") then
+    match Hashtbl.find_opt Logic.shape_pred_registry ("mem_" ^ type_name) with
+    | None -> ()
+    | Some mem_decl ->
+        List.iter (fun (ctor_name, args) ->
+          if Shape_library.element_index type_name args <> None then
+            match Hashtbl.find_opt Logic.z3_ctor_map ctor_name with
+            | None -> ()
+            | Some ctor_decl ->
+                let field_bvs = List.mapi (fun i s ->
+                  Expr.mk_const_s ctx (Printf.sprintf "bv_%s_%d" ctor_name i) s)
+                  (Z3.FuncDecl.get_domain ctor_decl) in
+                let u_bv = Expr.mk_const_s ctx "u" (Arithmetic.Integer.mk_sort ctx) in
+                let cons_term = Expr.mk_app ctx ctor_decl field_bvs in
+                (match Logic.unfold_rec_def ctx mem_decl [cons_term; u_bv] with
+                 | None -> ()
+                 | Some rhs ->
+                     let mem_cons = Expr.mk_app ctx mem_decl [cons_term; u_bv] in
+                     let axiom =
+                       Z3.Quantifier.expr_of_quantifier
+                         (Z3.Quantifier.mk_forall_const ctx (field_bvs @ [u_bv])
+                            (Boolean.mk_iff ctx mem_cons rhs)
+                            None [Z3.Quantifier.mk_pattern ctx [mem_cons]] [] None None)
+                     in
+                     Logic.axiom_registry := axiom :: !Logic.axiom_registry)
+        ) ctors
+
 let register_adt (type_name : string) (ctors : (string * basetype list) list) =
   if Hashtbl.mem Logic.z3_sort_map type_name then
     log "[Solver] ADT '%s' already registered, skipping\n" type_name
@@ -2969,6 +2953,17 @@ let register_adt (type_name : string) (ctors : (string * basetype list) list) =
        predicates), skip nothing — falls back to the prior, fully
        inclusive behavior, since there's no positive evidence to prefer
        one family over another. *)
+    (* Element-field rule 4 (see Shape_library.element_index): a node with
+       two subtrees and two int fields, neither between the subtrees, is
+       read as a leftist heap (rank, value: the last int is the element)
+       when the specifications use heap or leftist-heap predicates, and as
+       a treap or key/value tree (the first int is the element) otherwise.
+       Decided here, before any predicate of the type is derived. *)
+    if List.exists mentions_predicate
+         ["is_leftist"; "leftist_min"; "is_heap"; "heap_max"; "is_min_heap"; "heap_min"]
+       && not (List.exists mentions_predicate ["is_treap"; "treap_prio"])
+    then Hashtbl.replace Shape_library.prefer_last_element type_name ()
+    else Hashtbl.remove Shape_library.prefer_last_element type_name;
     let detects_bst_shape (ctors : (string * basetype list) list) : bool =
       let is_direct_rec bt = bt = RUserType type_name in
       List.exists (fun (_, args) ->
@@ -3020,8 +3015,14 @@ let register_adt (type_name : string) (ctors : (string * basetype list) list) =
        registers both together), so either one mentioned is enough. *)
     let rbtree_key = "is_rbtree_" ^ type_name in
     let mentions_predicate_family name =
+      let treap_mentioned =
+        mentions_predicate "is_treap" || mentions_predicate "treap_prio" in
       mentions_predicate name
-      || (name = bst_key && mentions_predicate "is_bst")
+      || (name = ("is_treap_" ^ type_name) && treap_mentioned)
+      (* is_treap's definition calls is_bst_<type>: skipping the BST
+         family made the treap derivation fail, leaving `is_treap_<type>`
+         unbound whenever a spec named only the treap family. *)
+      || (name = bst_key && (mentions_predicate "is_bst" || treap_mentioned))
       || (name = rbtree_key
           && (mentions_predicate "is_rbtree" || mentions_predicate "black_height"))
     in
@@ -3033,6 +3034,7 @@ let register_adt (type_name : string) (ctors : (string * basetype list) list) =
     let skip_bst = List.mem bst_key skip_families in
     derive_shape_predicates ~skip_bst type_name ctors;
     Shape_library.load_for_adt ~skip:skip_families ctx solver type_name ctors;
+    add_mem_unfold_axioms type_name ctors;
     (* Finalize this type's define-funs-rec group before the next
        register_adt call starts a new one. Without this, an unrelated
        later type (e.g. plain "list", registered for every program that
@@ -3099,7 +3101,7 @@ let define_function (name : string) (args : (string * string) list)
           (fun (n, _) sort -> Expr.mk_const_s ctx n sort) args arg_sorts in
         (try
           let body = logic_builder ret_sort args_exprs in
-          Z3.FuncDecl.add_rec_def ctx func_decl args_exprs body;
+          Logic.add_rec_def ctx func_decl args_exprs body;
           (* Save the (formal params, body) template so the CEX-search and
              falsify_directly paths can unfold f__impl(concrete_args) by
              substitution + Z3 simplification, instead of either choking
@@ -3361,6 +3363,7 @@ let rec strip_patterns expr =
    (MBQI) for facts like is_avl_avl t => all_less l v /\ all_greater r v
    when t = Node h l v r is a concrete equality in the path condition. *)
 let add_ground_adt_instances slvr expr =
+  let query_decl_names = lazy (collect_decl_names expr) in
   (* Collect all subterms that are equalities var = Ctor(args) *)
   let node_equalities = ref [] in
   (* Nullary constructors (Empty/Leaf/Nil/...) found bare anywhere in the
@@ -3437,7 +3440,7 @@ let add_ground_adt_instances slvr expr =
       (try
         if Hashtbl.mem Logic.z3_ctor_map fname then begin
           if Z3.Expr.get_num_args e > 0 then
-            node_equalities := (e, Z3.Expr.get_args e) :: !node_equalities
+            node_equalities := (e, Z3.Expr.get_args e, e) :: !node_equalities
           else
             nullary_terms := e :: !nullary_terms
         end
@@ -3475,7 +3478,7 @@ let add_ground_adt_instances slvr expr =
             let rname = Z3.Symbol.to_string (Z3.FuncDecl.get_name rfd) in
             if Hashtbl.mem Logic.z3_ctor_map rname
                && Z3.Expr.get_num_args rhs > 0 then
-              node_equalities := (lhs, Z3.Expr.get_args rhs) :: !node_equalities
+              node_equalities := (lhs, Z3.Expr.get_args rhs, rhs) :: !node_equalities
           with _ -> ());
           (* Also check lhs = Ctor — skipped when lhs/rhs are the same
              expression, since that's exactly the duplicate-producing
@@ -3486,7 +3489,7 @@ let add_ground_adt_instances slvr expr =
             let lname = Z3.Symbol.to_string (Z3.FuncDecl.get_name lfd) in
             if Hashtbl.mem Logic.z3_ctor_map lname
                && Z3.Expr.get_num_args lhs > 0 then
-              node_equalities := (rhs, Z3.Expr.get_args lhs) :: !node_equalities
+              node_equalities := (rhs, Z3.Expr.get_args lhs, lhs) :: !node_equalities
           with _ -> ())
         end
       end
@@ -3505,7 +3508,7 @@ let add_ground_adt_instances slvr expr =
      never wrong, so this can only shrink the query. *)
   let node_equalities =
     let seen = Hashtbl.create 32 in
-    List.filter (fun (tree_expr, _) ->
+    List.filter (fun (tree_expr, _, _) ->
       let id = try Z3.AST.get_id (Z3.Expr.ast_of_expr tree_expr) with _ -> -1 in
       if id < 0 then true
       else if Hashtbl.mem seen id then false
@@ -3558,7 +3561,7 @@ let add_ground_adt_instances slvr expr =
   ) nullary_terms;
   (* For each var = Ctor(args), add ground instances of shape predicates.
      Works generically for any registered ADT: AVL trees, heaps, etc. *)
-  List.iter (fun (tree_expr, ctor_args) ->
+  List.iter (fun (tree_expr, ctor_args, ctor_app) ->
     let n = List.length ctor_args in
     (* Determine the sort name of tree_expr to look up the right predicates *)
     let sort_name =
@@ -3662,191 +3665,59 @@ let add_ground_adt_instances slvr expr =
             | _ -> ())
        | _ -> ())
     end;
-    (* ---- Generic mem unfolding for any ADT ----
-       Skip if the binomial-heap-specific block above already asserted the
-       correct mem_tree_list bridge for this sort. This generic block only
-       looks for ctor_args whose sort is *exactly* sort_name (e.g.
-       "tree_list"), missing fields of a *different but related* type (e.g.
-       "tree") that also contribute to membership via a different predicate
-       (mem_tree). For treeLCons(hd:tree, tl:tree_list), this generic block
-       would otherwise assert the wrong/contradictory
-         forall u, mem_tree_list(treeLCons(hd,tl),u) <=> mem_tree_list(tl,u)
-       (dropping hd's contribution entirely), which combined with the
-       correct binomial-specific bridge
-         forall u, mem_tree_list(treeLCons(hd,tl),u) <=> mem_tree(hd,u) \/ mem_tree_list(tl,u)
-       forces mem_tree(hd,u) => mem_tree_list(tl,u) for all u — unsatisfiable
-       for any non-degenerate hd, making every query's premise vacuously
-       false and every spec spuriously "valid". *)
-    let mem_name = "mem_" ^ sort_name in
-    if not !binomial_mem_handled then
-    (match Hashtbl.find_opt Logic.shape_pred_registry mem_name with
-     | Some mem ->
-         let u_sort = Arithmetic.Integer.mk_sort ctx in
-         let u_bv = Quantifier.mk_bound ctx 0 u_sort in
-         (* Collect int args as equality candidates, rec args as recursive mem calls.
-            For AVL types the first Int field is the stored height, not a tree
-            element — exclude it so we don't treat the height as a member of
-            the tree. This used to just check "List.length all_ints > 1 ->
-            drop the first" whenever is_avl_<sort_name> happened to be
-            registered — correct only for the height-first convention
-            (AVL's own), and WRONG for a value-then-height layout like
-            data/cameleer_set.ml's `Node of tree*int*tree*int` (Node_f1 is
-            the value, Node_f3 is the height): dropping the *first* int
-            there drops the actual value and keeps the height, so this
-            ground instance ended up asserting "mem_tree(t,u) <=> (u=height
-            || ...)" — an extra, genuinely wrong disjunct (confirmed via
-            data/cameleer_set.ml's remove_min_elt: the asserted ground
-            equality for `t = Node(l,nv,r,w7)` included `u = w7`, forcing
-            `mem_tree(t, w7) = true` unconditionally regardless of whether
-            the height value w7 is actually a tree member). Same "prefer
-            whichever int field is sandwiched between two recursive fields"
-            heuristic derive_shape_predicates's own data_int_indices
-            already uses for exactly this reason — mirrored here instead of
-            the naive drop-first rule, since ctor_args are Z3 exprs (not
-            basetypes) so the position/sort computation looks slightly
-            different but the underlying heuristic is identical. *)
-         let int_args =
-           let all_int_idxs = List.mapi (fun i a -> (i, a)) ctor_args
-             |> List.filter (fun (_, a) ->
-                  try Z3.Sort.equal (Z3.Expr.get_sort a) (Arithmetic.Integer.mk_sort ctx)
-                  with _ -> false) in
-           if List.length all_int_idxs <= 1 then List.map snd all_int_idxs
-           else
-             let rec_idxs = List.mapi (fun i a -> (i, a)) ctor_args
-               |> List.filter_map (fun (i, a) ->
-                    try if Z3.Sort.to_string (Z3.Expr.get_sort a) = sort_name
-                        then Some i else None
-                    with _ -> None) in
-             let sandwiched = List.filter (fun (i, _) ->
-               List.exists (fun r -> r < i) rec_idxs &&
-               List.exists (fun r -> r > i) rec_idxs
-             ) all_int_idxs in
-             (match sandwiched with
-              | [] -> List.map snd all_int_idxs
-              | _ -> List.map snd sandwiched)
-         in
-         let rec_args = List.filter (fun a ->
-           try let s = Z3.Sort.to_string (Z3.Expr.get_sort a) in s = sort_name
-           with _ -> false) ctor_args in
-         let mem_tree = Expr.mk_app ctx mem [tree_expr; u_bv] in
-         let eq_vals = List.map (fun iv -> Boolean.mk_eq ctx u_bv iv) int_args in
-         let mem_recs = List.map (fun rv -> Expr.mk_app ctx mem [rv; u_bv]) rec_args in
-         (* `Z3.Boolean.mk_or ctx []` does NOT evaluate to the mathematically
-            correct `false` (the identity for an empty disjunction) — it
-            silently returns a term that PRINTS as the bare, meaningless
-            token "or" (confirmed directly via a minimal standalone Z3
-            OCaml-bindings repro: `Boolean.mk_or ctx []` → `Expr.to_string`
-            = literally `"or"`), which Z3 then treats as a completely
-            FRESH, UNCONSTRAINED 0-ary boolean — not a real fact at all.
-            `eq_vals @ mem_recs` is empty whenever this ADT's constructor
-            has neither an Int field nor a same-sort recursive field among
-            `ctor_args` — true for any record-desugared-to-ADT type whose
-            fields are themselves collections (e.g. `vocal/Queue.ml`'s
-            `queue = { front: int list; back: int list }`, where `mem_queue`
-            is still auto-derived by register_adt for every ADT
-            unconditionally, but has nothing to actually search through).
-            Every OTHER `Boolean.mk_or ctx <list>` call site in this
-            codebase already guards this exact case (`mk_or_safe` in
-            shape_library.ml, or an inline `if xs = [] then mk_false else
-            mk_or ctx xs`) — this one, inside add_ground_adt_instances's
-            own "generic mem unfolding for any ADT" block, was the one
-            overlooked spot. Confirmed as a genuine soundness bug, not
-            just a cosmetic one: `vocal/Queue.ml`'s `add`, checked against
-            the deliberately-false claim `forall u, mem_list v.front u`
-            (every integer is a member of a finite list — clearly false,
-            e.g. `add 5 {front=[];back=[]}` gives `v.front=[5]`, and 999
-            isn't in it), reported `valid` before this fix — traced via a
-            direct Z3 formula dump to exactly this stray
-            `mem_queue(<ground term>, u) <=> or` axiom (the ground term
-            here being `add`'s own internal `{front=q.front;
-            back=x::q.back}` construction, fed to `add_ground_adt_instances`
-            as part of the query's own extra_assertions). *)
-         let rhs = match eq_vals @ mem_recs with
-           | [] -> Boolean.mk_false ctx
-           | xs -> Boolean.mk_or ctx xs
-         in
-         let q = Quantifier.mk_forall ctx [u_sort]
-           [Symbol.mk_string ctx "u"]
-           (Boolean.mk_iff ctx mem_tree rhs)
-           None [] [] None None
-           |> Quantifier.expr_of_quantifier in
-         Solver.add slvr [q];
-         (* ord_left_<X>/ord_right_<X>/cross_<X> ground unfolding -- was
-            entirely missing here, unlike mem_<X> just above. Consequence:
-            any solver relying on this function for grounding (most
-            notably try_concrete_cex_search's own per-combo solver, which
-            explicitly runs with smt.mbqi=false) had NOTHING forcing
-            these three predicates' own recursive definitions to actually
-            unfold for a concrete tree value -- Z3 was free to leave the
-            application completely unconstrained rather than deriving its
-            real value. Confirmed as a genuine, reproducible soundness
-            bug, not hypothetical: a red-black tree's own trivial single
-            node `Node(c, Empty, x, Empty)` (definitionally, ord_left of
-            this can only be false -- Empty has no members at all) came
-            back with a real SAT model claiming
-            `ord_left_tree(Node(c,Empty,x,Empty), x, w) = true` for an
-            arbitrary w, letting a trivially-false claim about it
-            "disprove" a genuinely true property via the CEX-search
-            fallback. Scoped to the same canonical "one int value +
-            exactly two same-type recursive fields" shape ord_left_X/
-            ord_right_X/cross_X's own definitions are only ever fully
-            meaningful for (reusing int_args/rec_args already computed
-            above for the mem_X unfolding) -- for any other shape those
-            predicates only ever recurse into child fields anyway (no
-            base case in their own definition to ground), so there is
-            nothing additional to assert there. *)
-         (if List.length int_args = 1 && List.length rec_args = 2 then begin
-           let val_arg   = List.hd int_args in
-           let left_arg  = List.nth rec_args 0 in
-           let right_arg = List.nth rec_args 1 in
-           let u_bv2 = Quantifier.mk_bound ctx 1 u_sort in
-           let w_bv2 = Quantifier.mk_bound ctx 0 u_sort in
-           let u_sym = Symbol.mk_string ctx "u" in
-           let w_sym = Symbol.mk_string ctx "w" in
-           let mk_uw_iff app_lhs rhs =
-             Quantifier.mk_forall ctx [u_sort; u_sort] [u_sym; w_sym]
-               (Boolean.mk_iff ctx app_lhs rhs)
-               None [] [] None None
-             |> Quantifier.expr_of_quantifier
-           in
-           (match Hashtbl.find_opt Logic.shape_pred_registry ("ord_left_" ^ sort_name) with
-            | Some ord_left ->
-                let lhs = Expr.mk_app ctx ord_left [tree_expr; u_bv2; w_bv2] in
-                let rhs = Boolean.mk_or ctx [
-                  Boolean.mk_and ctx [
-                    Boolean.mk_eq ctx u_bv2 val_arg;
-                    Expr.mk_app ctx mem [left_arg; w_bv2]];
-                  Expr.mk_app ctx ord_left [left_arg;  u_bv2; w_bv2];
-                  Expr.mk_app ctx ord_left [right_arg; u_bv2; w_bv2] ] in
-                Solver.add slvr [mk_uw_iff lhs rhs]
-            | None -> ());
-           (match Hashtbl.find_opt Logic.shape_pred_registry ("ord_right_" ^ sort_name) with
-            | Some ord_right ->
-                let lhs = Expr.mk_app ctx ord_right [tree_expr; u_bv2; w_bv2] in
-                let rhs = Boolean.mk_or ctx [
-                  Boolean.mk_and ctx [
-                    Boolean.mk_eq ctx u_bv2 val_arg;
-                    Expr.mk_app ctx mem [right_arg; w_bv2]];
-                  Expr.mk_app ctx ord_right [left_arg;  u_bv2; w_bv2];
-                  Expr.mk_app ctx ord_right [right_arg; u_bv2; w_bv2] ] in
-                Solver.add slvr [mk_uw_iff lhs rhs]
-            | None -> ());
-           (match Hashtbl.find_opt Logic.shape_pred_registry ("cross_" ^ sort_name) with
-            | Some cross ->
-                let lhs = Expr.mk_app ctx cross [tree_expr; u_bv2; w_bv2] in
-                let rhs = Boolean.mk_or ctx [
-                  Boolean.mk_and ctx [
-                    Expr.mk_app ctx mem [left_arg;  u_bv2];
-                    Expr.mk_app ctx mem [right_arg; w_bv2]];
-                  Boolean.mk_and ctx [
-                    Expr.mk_app ctx mem [right_arg; u_bv2];
-                    Expr.mk_app ctx mem [left_arg;  w_bv2]];
-                  Expr.mk_app ctx cross [left_arg;  u_bv2; w_bv2];
-                  Expr.mk_app ctx cross [right_arg; u_bv2; w_bv2] ] in
-                Solver.add slvr [mk_uw_iff lhs rhs]
-            | None -> ())
-         end)
-     | _ -> ());
+    (* ---- mem_X / ord_left_X / ord_right_X / cross_X ground unfolding ----
+       For a term known to equal a constructor application, assert one
+       unfolding of each of these predicates on it. The right-hand side is
+       the predicate's own recorded definition with the constructor term
+       substituted (Logic.unfold_rec_def), not a re-implementation of it.
+       Re-implemented versions used to drift from the definitions — which
+       int field counts as an element, whether list-of-self or foreign
+       children count, the BST ordering conjuncts in mem_<bst>, the
+       directed vs symmetric cross_<X> — and any drift is an inconsistent
+       axiom set in which every query is vacuously valid (confirmed with
+       `More (3, 7, Void)` for `type bucket = Void | More of int * int *
+       bucket`: the spec `false` verified). The ground instance for
+       pairing/binomial children lists is handled by the list block above
+       (binomial_mem_handled), and stays there.
+
+       ord_left_X/ord_right_X/cross_X must be grounded too, not only
+       mem_X: solvers that run with smt.mbqi=false (notably
+       try_concrete_cex_search's per-combination solver) otherwise leave
+       their applications on concrete trees unconstrained, which once let
+       a spurious model "disprove" a true property of a red-black tree. *)
+    if not !binomial_mem_handled then begin
+      let int_sort = Arithmetic.Integer.mk_sort ctx in
+      let u_c = Expr.mk_fresh_const ctx "gu" int_sort in
+      let w_c = Expr.mk_fresh_const ctx "gw" int_sort in
+      let ground prefix extra =
+        match Hashtbl.find_opt Logic.shape_pred_registry (prefix ^ sort_name) with
+        | None -> ()
+        | Some decl ->
+            let dom = Z3.FuncDecl.get_domain decl in
+            if List.length dom = 1 + List.length extra
+               && (try Z3.Sort.equal (List.hd dom) (Z3.Expr.get_sort tree_expr)
+                   with _ -> false)
+            then
+              match Logic.unfold_rec_def ctx decl (ctor_app :: extra) with
+              | None -> ()
+              | Some rhs ->
+                  let lhs = Expr.mk_app ctx decl (tree_expr :: extra) in
+                  let q = Quantifier.mk_forall_const ctx extra
+                            (Boolean.mk_eq ctx lhs rhs) None [] [] None None
+                          |> Quantifier.expr_of_quantifier in
+                  Solver.add slvr [q]
+      in
+      ground "mem_" [u_c];
+      (* The three binary-relation predicates only when the query itself
+         mentions them: their unfoldings cannot help otherwise, and on
+         the AVL insertion proof (test_data/avl_insert.ml, `is_avl_avl
+         v`) asserting them anyway turned a reliably valid result into a
+         mostly unknown one within the time budget. *)
+      List.iter (fun prefix ->
+        if List.mem (prefix ^ sort_name) (Lazy.force query_decl_names)
+        then ground prefix [u_c; w_c]
+      ) ["ord_left_"; "ord_right_"; "cross_"]
+    end;
     (* ---- is_heap ground instance ---- *)
     let is_heap_name = "is_heap_" ^ sort_name in
     let heap_max_name = "heap_max_" ^ sort_name in

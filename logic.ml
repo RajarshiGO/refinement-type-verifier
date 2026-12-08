@@ -43,6 +43,69 @@ let impl_body_templates
   : (string, Z3.Expr.expr list * Z3.Expr.expr) Hashtbl.t
   = Hashtbl.create 16
 
+(* The latest (formal parameters, body) given to add_rec_def for every
+   recursive predicate, by declared name. Used to build the per-
+   constructor unfolding axioms and per-query ground instances by
+   substitution into the real definition, so that they cannot disagree
+   with it (a disagreement makes the axiom set inconsistent and every
+   query vacuously valid). Z3 identifies declarations by name and
+   signature, so a later definition of the same name replaces the
+   earlier one here, as it does in Z3. *)
+let rec_def_bodies
+  : (string, Z3.Expr.expr list * Z3.Expr.expr) Hashtbl.t
+  = Hashtbl.create 32
+
+let add_rec_def ctx (decl : Z3.FuncDecl.func_decl)
+    (params : Z3.Expr.expr list) (body : Z3.Expr.expr) =
+  Hashtbl.replace rec_def_bodies
+    (Z3.Symbol.to_string (Z3.FuncDecl.get_name decl)) (params, body);
+  Z3.FuncDecl.add_rec_def ctx decl params body
+
+(* Unfold one application of a recorded recursive predicate on the given
+   arguments: the definition's body with the formal parameters replaced
+   and simplified (recognizers and selectors applied to constructor terms
+   reduce away). None if no definition was recorded. *)
+let unfold_rec_def ctx (decl : Z3.FuncDecl.func_decl) (args : Z3.Expr.expr list)
+  : Z3.Expr.expr option =
+  match Hashtbl.find_opt rec_def_bodies
+          (Z3.Symbol.to_string (Z3.FuncDecl.get_name decl)) with
+  | Some (params, body) when List.length params = List.length args ->
+      (* Simplify over fresh placeholder constants, not over the actual
+         argument terms: the simplifier would otherwise also rewrite the
+         arguments themselves (inlining `max`, normalising arithmetic),
+         so the unfolding would mention terms that differ from the ones in
+         the query, and E-matching has to reconnect them. Only the
+         constructor at the head of an argument is kept, so that its
+         recognizer and selectors reduce; its fields and every other
+         argument are placeholders, substituted back afterwards. *)
+      let fresh e = Z3.Expr.mk_fresh_const ctx "uf" (Z3.Expr.get_sort e) in
+      let placeholders = ref [] in
+      let abstract a =
+        let is_ctor =
+          try
+            Z3.AST.get_ast_kind (Z3.Expr.ast_of_expr a) = Z3enums.APP_AST
+            && Z3.Expr.get_num_args a > 0
+            && Hashtbl.mem z3_ctor_map
+                 (Z3.Symbol.to_string (Z3.FuncDecl.get_name (Z3.Expr.get_func_decl a)))
+          with _ -> false
+        in
+        if is_ctor then begin
+          let fields = Z3.Expr.get_args a in
+          let ks = List.map fresh fields in
+          placeholders := List.combine ks fields @ !placeholders;
+          Z3.Expr.mk_app ctx (Z3.Expr.get_func_decl a) ks
+        end else begin
+          let k = fresh a in
+          placeholders := (k, a) :: !placeholders;
+          k
+        end
+      in
+      let abstract_args = List.map abstract args in
+      let unfolded = Z3.Expr.simplify (Z3.Expr.substitute body params abstract_args) None in
+      let ks, actuals = List.split !placeholders in
+      Some (Z3.Expr.substitute unfolded ks actuals)
+  | _ -> None
+
 type op =
   | Plus | Minus | Mult | Div | Mod
   | Eq | Neq | Lt | Le | Gt | Ge

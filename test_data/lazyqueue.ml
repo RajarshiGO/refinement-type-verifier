@@ -12,11 +12,11 @@ let checkf (front : int list) (rear : int list) : int list * int list =
   match front with
   | [] -> (reverse rear, [])
   | _ -> (front, rear)
-[@@ensures "forall u, mem_list (fst v) u || mem_list (snd v) u <==> mem_list front u || mem_list rear u"]
+[@@ensures "forall u, (mem_list (fst v) u || mem_list (snd v) u) <==> (mem_list front u || mem_list rear u)"]
 
 let snoc (front : int list) (rear : int list) (x : int) : int list * int list =
   checkf front (x :: rear)
-[@@ensures "forall u, mem_list (fst v) u || mem_list (snd v) u <==> (u = x || mem_list front u || mem_list rear u)"]
+[@@ensures "forall u, (mem_list (fst v) u || mem_list (snd v) u) <==> ((u = x) || mem_list front u || mem_list rear u)"]
 
 let head (front : int list) (rear : int list) : int =
   match front with
@@ -28,4 +28,4 @@ let tail (front : int list) (rear : int list) : int list * int list =
   match front with
   | _ :: rest -> checkf rest rear
   | [] -> (match reverse rear with | _ :: rest -> checkf rest [] | [] -> ([], []))
-[@@ensures "forall u, mem_list (fst v) u || mem_list (snd v) u ==> mem_list front u || mem_list rear u"] *)
+[@@ensures "forall u, (mem_list (fst v) u || mem_list (snd v) u) ==> (mem_list front u || mem_list rear u)"] *)
