@@ -1,0 +1,4 @@
+(executable
+ (name main)
+ (libraries z3 ocaml-compiler-libs.common str unix)
+ (modules main parser_frontend ast logic pretty typechecker solver shape_library))
